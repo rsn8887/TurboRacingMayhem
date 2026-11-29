@@ -2,6 +2,7 @@
 // HUD/menu text is queued in logical (640x360) coordinates and drawn after the game canvas
 // at the real output resolution, so it stays crisp when the pixel art is scaled up.
 #pragma once
+#include <thread>
 #include <SDL.h>
 #include <SDL_ttf.h>
 #include <string>
@@ -24,9 +25,6 @@ struct TextStyle {
     double alpha = 1.0;
 };
 
-// set on threads that draw a strip of the HUD in parallel: their text.draw() calls are ignored, so the text
-// is queued exactly once (by the main thread)
-extern thread_local bool textMuted;
 
 class TextLayer {
 public:
@@ -46,6 +44,9 @@ private:
     TTF_Font* font(FontId f, int px, int outline);
     Entry* entry(SDL_Renderer* r, const std::string& s, const TextStyle& st);
 
+    // only the thread that set up the text layer queues text: the render threads draw strips of the HUD too, and
+    // their text.draw() calls are ignored, so the text is queued exactly once
+    std::thread::id owner_;
     std::map<long long, TTF_Font*> fonts_;
     std::unordered_map<std::string, Entry> cache_;
     std::vector<Cmd> queue_;

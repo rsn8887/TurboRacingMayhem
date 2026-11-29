@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <memory>
 
 struct Rect { int x, y, w, h; };
 
@@ -70,8 +71,27 @@ struct ByteMap {
     void buildMips();
 };
 
+// Scratch memory for the drawing code, one set per canvas (every render thread draws into its own canvas).
+// It replaces thread_local variables, which don't work in the render threads on the PS Vita.
+enum ScratchSlot { SCR_COLS, SCR_VROW, SCR_VMASK, SCR_PROJ, SCR_CEIL, SCR_TYRES, SCR_EXHAUST, SCR_OPENRECT, SCR_NIGHT };
+class ScratchStore {
+public:
+    ScratchStore() = default;
+    ScratchStore(const ScratchStore&) {}                         // a copy gets its own (empty) scratch memory
+    ScratchStore& operator=(const ScratchStore&) { return *this; }
+    template <class T> T& get(ScratchSlot slot) {
+        if (size_t(slot) >= items_.size()) items_.resize(size_t(slot) + 1);
+        std::shared_ptr<void>& p = items_[size_t(slot)];
+        if (!p) p = std::shared_ptr<void>(new T(), [](void* q) { delete static_cast<T*>(q); });
+        return *static_cast<T*>(p.get());
+    }
+private:
+    std::vector<std::shared_ptr<void>> items_;
+};
+
 class Canvas : public Bitmap {
 public:
+    ScratchStore scratch;
     Rect clip{0, 0, CANVAS_W, CANVAS_H};
     Canvas() : Bitmap(CANVAS_W, CANVAS_H, rgb(0, 0, 0)) {}
 

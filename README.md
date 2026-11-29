@@ -17,6 +17,8 @@ A pseudo-3D arcade racer in the style of Outrun and Lotus Esprit Turbo Challenge
 | Gear up / down (manual) | X / Z | E / Q | RB / LB |
 | Pause | Esc or P | | Start |
 
+On the PS Vita: Cross accelerates, Circle brakes, Square or Triangle fires the nitro, and L / R change gears.
+
 **Drift:** tap the brake while steering into a bend at speed (over about 130 km/h) and keep the throttle down. The tail swings out and the car holds a tighter line with little loss of speed. Countersteer or straighten up to end it.
 
 **Nitro:** once the bar (bottom left) is full, hold the nitro button for a burst of power and a higher top speed until the bar is empty or you let go. It can only be fired again when the bar is full; it refills slowly on its own and much faster while you drift. The CPU drivers use nitro and drift too.
@@ -55,6 +57,18 @@ On the Switch:
 - Launch the game through title takeover (hold **R** while starting an installed game). The album applet doesn't have enough memory for it.
 - For less memory and CPU load, add `-DTURBO_RENDER_SCALE=1` to the first `cmake` command. The game then renders at 640×360.
 
+**PS Vita**
+```sh
+docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src vitasdk/vitasdk:2026.08 \
+  sh -c 'cmake -S ./TurboRacingMayhem -B build-vita -DPLATFORM=VITA && cmake --build build-vita -j'
+```
+This creates `build-vita/TurboRacingMayhem.vpk`; install it with VitaShell. With a local VitaSDK (SDL2, SDL2_ttf and SceShaccCgExt installed with vdpm, and `VITASDK` set), run the two `cmake` commands directly.
+
+On the Vita:
+- The game draws through vitaGL, so it needs the shader compiler module `ur0:data/libshacccg.suprx` on the Vita.
+- It renders at 1280×720 like the Switch version and scales the picture down to the Vita's screen. To fit into the Vita's memory, it loads the graphics at half detail (`TURBO_ASSET_SHRINK=2`); on the Vita's screen this looks the same.
+- For a faster frame rate, add `-DTURBO_RENDER_SCALE=1` to the first `cmake` command. The game then renders at 640×360.
+
 **Android** (handhelds like the Ayaneo Pocket Air Mini, and phones or TVs with a controller)
 ```sh
 docker build --platform linux/amd64 -t turboracingmayhem-android TurboRacingMayhem/android
@@ -72,6 +86,6 @@ All graphics are PNG atlases in `assets/` and can be edited with any image edito
 
 `./build/turbo_assetgen TurboRacingMayhem/assets` regenerates all assets. **Careful: this overwrites your hand edits.**
 
-The app icons are in `icon/`: `icon_switch.jpg` for the Switch, `TurboRacingMayhem.icns` for macOS, `android/` for Android, and `icon.png` as the 1024×1024 original. `./build/turbo_assetgen --icons TurboRacingMayhem/icon` paints them again.
+The app icons are in `icon/`: `icon_switch.jpg` for the Switch, `TurboRacingMayhem.icns` for macOS, `android/` for Android, and `icon.png` as the 1024×1024 original. `./build/turbo_assetgen --icons TurboRacingMayhem/icon` paints them again. The PS Vita's icon and LiveArea pictures are in `vita/`.
 
 assisted by Claude

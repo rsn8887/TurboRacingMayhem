@@ -3,6 +3,10 @@
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
+#endif
 #include "sprites.h"
 #include "cars.h"
 #include "text.h"
@@ -18,6 +22,7 @@
 #include <thread>
 #include <chrono>
 #include <map>
+#include <deque>
 
 namespace {
 struct Proj {
@@ -28,10 +33,10 @@ struct Proj {
 };
 // per thread (strips are rendered in parallel). Kept on the heap: big thread-local arrays would need a big
 // per-thread TLS block, which some platforms (Switch) don't give their threads.
-thread_local std::vector<Proj> projBuf;
-thread_local std::vector<std::array<double, 2>> g_tyrePts;
-thread_local bool g_nightLights = false;   // rainy night: cars drive with their lights on   // rear tyre contact points of the car drawn last
-thread_local std::vector<double> ceilBuf;   // rows above this are hidden behind nearer tunnel ceilings
+// (kept in the canvas's scratch memory, one set per render thread:)
+using TyrePts = std::vector<std::array<double, 2>>;
+TyrePts& tyrePts(Canvas& cv) { return cv.scratch.get<TyrePts>(SCR_TYRES); }   // rear tyre contact points of the car drawn last
+bool& nightLights(Canvas& cv) { return cv.scratch.get<bool>(SCR_NIGHT); }      // rainy night: cars drive with their lights on
 
 inline double fogAt(const Theme& th, double z) {
     return th.fogDensity > 0 ? std::min(0.92, 1 - std::exp(-th.fogDensity * z)) : 0.0;
@@ -450,13 +455,13 @@ void drawCarSprite(Canvas& cv, const Car& c, double cx, double bottom, double gr
     drawCarShadow(cv, c.type, yawIdx, elevIdx, cx - w / 2, groundTop, w, h, shadowClip, sa);
     double top = bottom - h * double(CAR_ANCHOR_Y) / CAR_BMP_H;
     drawCar(cv, c.type, CAR_COLORS[c.color], yawIdx, elevIdx, c.braking, cx - w / 2, top, w, h, clip, fog, fogColor);
-    if (g_nightLights)                                  // tail lights glow red, even far off in the dark
+    if (nightLights(cv))                                  // tail lights glow red, even far off in the dark
         drawCarTailLights(cv, c.type, CAR_COLORS[c.color], yawIdx, elevIdx, cx - w / 2, top, w, h, clip, fog * 0.15, fogColor,
                           &gfx.lampGlow);
-    carTyres(c.type, yawIdx, elevIdx, cx - w / 2, top, w, h, g_tyrePts);   // for the tyre smoke drawn after it
+    carTyres(c.type, yawIdx, elevIdx, cx - w / 2, top, w, h, tyrePts(cv));   // for the tyre smoke drawn after it
     // nitrous: a flame out of every exhaust pipe, exactly where the pipe is in this frame
     if (c.boostVis > 0.05 && c.crashTimer <= 0) {
-        thread_local std::vector<std::array<double, 2>> ex;
+        TyrePts& ex = cv.scratch.get<TyrePts>(SCR_EXHAUST);
         carExhausts(c.type, yawIdx, elevIdx, cx - w / 2, top, w, h, ex);
         double size = body * (ex.size() >= 4 ? 0.30 : 0.40) * c.boostVis;
         for (size_t k = 0; k < ex.size(); ++k) {
@@ -801,6 +806,8 @@ void renderView(Canvas& cv, const Rect& vp, const Race& race, int carIndex, cons
     const Theme& th = tr.theme;
     const Car& car = race.cars[carIndex];
     const int N = tr.count();
+    std::vector<Proj>& projBuf = cv.scratch.get<std::vector<Proj>>(SCR_PROJ);
+    std::vector<double>& ceilBuf = cv.scratch.get<std::vector<double>>(SCR_CEIL);   // rows above this are hidden behind nearer tunnel ceilings
     projBuf.resize(DRAW_DIST);
     ceilBuf.resize(DRAW_DIST);
     Proj* const proj = projBuf.data();
@@ -844,7 +851,7 @@ void renderView(Canvas& cv, const Rect& vp, const Race& race, int carIndex, cons
     while (insideRun < DRAW_DIST && tr.segs[(base.index + insideRun) % N].tunnel) ++insideRun;
     // deep in a tunnel whose exit lies beyond the draw distance: the far end is black, not sky - only a real
     // exit (drawn as a bright hole) may show the outside
-    g_nightLights = th.rain;
+    nightLights(cv) = th.rain;
     if (insideRun >= DRAW_DIST) cv.rect(vp.x, vp.y, vp.w, vp.h, TUNNEL_BLACK);
     else drawBackground(cv, vp, th, car, horizonY, s, tr.stage);
 
@@ -895,7 +902,7 @@ void renderView(Canvas& cv, const Rect& vp, const Race& race, int carIndex, cons
     // part of it in view (rising above the wall in a climbing bend, say) is the grey outside of the structure.
     // opening[n] = the screen rectangle of the opening of the tunnel segment n belongs to (outside tunnels only).
     struct OpenRect { double x0, y0, x1, y1; bool on; };
-    thread_local std::vector<OpenRect> openRect;
+    std::vector<OpenRect>& openRect = cv.scratch.get<std::vector<OpenRect>>(SCR_OPENRECT);
     openRect.assign(DRAW_DIST, OpenRect{0, 0, 0, 0, false});
     {
         OpenRect cur{0, 0, 0, 0, false};
@@ -1303,9 +1310,9 @@ void renderView(Canvas& cv, const Rect& vp, const Race& race, int carIndex, cons
             drawCarSprite(cv, c, carX, ry - lift, ry, w, p.clip, fogC, fogCol, std::clamp(1 - c.air / 2400, 0.35, 1.0), viewAngle,
                           viewElev, unsigned(opt.frame));
             if (c.splash > 0 && bodyW > 4)                     // driving through a puddle
-                drawSplash(cv, g_tyrePts, carX, ry, bodyW, p.clip, race.time, unsigned(r.idx) * 101, std::min(1.0, c.splash / 0.25), fogC * 0.5);
+                drawSplash(cv, tyrePts(cv), carX, ry, bodyW, p.clip, race.time, unsigned(r.idx) * 101, std::min(1.0, c.splash / 0.25), fogC * 0.5);
             if (c.drifting && !c.airborne && bodyW > 4)       // CPU drivers drift too
-                drawDriftSparks(cv, g_tyrePts, carX, ry, bodyW, p.clip, race.time, unsigned(r.idx) * 101, c.driftVis,
+                drawDriftSparks(cv, tyrePts(cv), carX, ry, bodyW, p.clip, race.time, unsigned(r.idx) * 101, c.driftVis,
                                 c.inTunnel ? 0 : fogC);   // sparks glow even in the dark of a tunnel
             if (c.onDirt && !c.airborne && c.speed > 2000 * SPEED_SCALE) {     // dust cloud behind cars on dirt
                 for (int i = 0; i < 3; ++i) {
@@ -1344,15 +1351,15 @@ void renderView(Canvas& cv, const Rect& vp, const Race& race, int carIndex, cons
         const bool wallSparks = car.wallScrape > 0 && car.speed > 1500 * SPEED_SCALE;    // grinding along a tunnel wall
         bool smoke = !wallSparks && car.skid > 0.3 && (car.speed > 2000 * SPEED_SCALE || car.startBog > 0);   // wheelspin on the grid too
         if (car.splash > 0)
-            drawSplash(cv, g_tyrePts, cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101, std::min(1.0, car.splash / 0.25), 0);
+            drawSplash(cv, tyrePts(cv), cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101, std::min(1.0, car.splash / 0.25), 0);
         const bool drift = car.drifting && !car.airborne && !dust;
         if (drift)                                          // drifting: a shower of sparks instead of smoke
-            drawDriftSparks(cv, g_tyrePts, cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101, car.driftVis, 0);
+            drawDriftSparks(cv, tyrePts(cv), cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101, car.driftVis, 0);
         else if (dust || smoke)
-            drawTyreSmoke(cv, dust ? gfx.dust : gfx.smoke, g_tyrePts, cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101,
+            drawTyreSmoke(cv, dust ? gfx.dust : gfx.smoke, tyrePts(cv), cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101,
                           tint, TUNNEL_BLACK);
         if (wallSparks)
-            drawWallSparks(cv, g_tyrePts, cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101 + 7, car.wallSide,
+            drawWallSparks(cv, tyrePts(cv), cx, by, bw, 1e9, race.time, unsigned(carIndex) * 101 + 7, car.wallSide,
                            std::min(1.0, car.wallScrape / 0.15));
         else if (car.bumpTimer > 0) {
             for (int i = 0; i < 5; ++i) {
@@ -1515,19 +1522,36 @@ public:
         unsigned hw = std::thread::hardware_concurrency();
         int n = int(std::clamp(hw ? hw : 1u, 1u, 4u));
         if (const char* e = std::getenv("TURBO_THREADS")) n = std::clamp(std::atoi(e), 1, 8);   // debug / tuning
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
         n = 3;                                   // games get cores 0-2: the main thread + one worker on 1 and 2
 #endif
         canvases_.resize(size_t(n - 1));
         for (int i = 0; i < n - 1; ++i) {
             canvases_[size_t(i)] = std::make_unique<Canvas>();
+#ifdef __vita__
+            // a thread with a known stack size (the default for new threads is small on the Vita)
+            starts_.push_back({this, i});
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, 512 * 1024);
+            pthread_t t;
+            if (pthread_create(&t, &a, [](void* p) -> void* { auto* st = static_cast<Start*>(p); st->pool->loop(st->index); return nullptr; },
+                               &starts_.back()) == 0)
+                threads_.push_back(t);
+            pthread_attr_destroy(&a);
+#else
             threads_.emplace_back([this, i] { loop(i); });
+#endif
         }
     }
     ~RenderPool() {
         { std::lock_guard<std::mutex> l(m_); quit_ = true; ++gen_; }
         cv_.notify_all();
+#ifdef __vita__
+        for (auto& t : threads_) pthread_join(t, nullptr);
+#else
         for (auto& t : threads_) t.join();
+#endif
     }
     int strips() const { return int(threads_.size()) + 1; }
     Canvas& canvas(int i) { return *canvases_[size_t(i)]; }
@@ -1551,6 +1575,8 @@ private:
 #ifdef __SWITCH__
         int core = 1 + i % 2;                    // spread the workers over the free cores
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+#elif defined(__vita__)
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), i % 2 ? SCE_KERNEL_CPU_MASK_USER_2 : SCE_KERNEL_CPU_MASK_USER_1);
 #endif
         unsigned seen = 0;
         for (;;) {
@@ -1569,7 +1595,13 @@ private:
             }
         }
     }
+#ifdef __vita__
+    struct Start { RenderPool* pool; int index; };
+    std::deque<Start> starts_;                   // (a deque: the addresses handed to the threads stay valid)
+    std::vector<pthread_t> threads_;
+#else
     std::vector<std::thread> threads_;
+#endif
     std::vector<std::unique_ptr<Canvas>> canvases_;
     std::mutex m_;
     std::condition_variable cv_, done_;
@@ -1632,11 +1664,9 @@ void renderViewParallel(Canvas& cv, const Rect& vp, const Race& race, int carInd
         int y0 = stripY(k), y1 = stripY(k + 1);
         c.band = {vp.x, y0, vp.w, y1 - y0};
         renderView(c, vp, race, carIndex, o);
-        if (hud) {                                          // the HUD's panels per strip; its text once (strip 0)
-            textMuted = k != 0;
-            c.setClip(vp);
+        if (hud) {                                          // the HUD's panels per strip; its text once (strip 0, on
+            c.setClip(vp);                                  // the main thread: text.draw() ignores the others)
             drawHud(c, vp, race, carIndex, opt.frame);
-            textMuted = false;
         }
         c.band = {0, 0, c.w, c.h};
         c.resetClip();

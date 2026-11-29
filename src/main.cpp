@@ -21,6 +21,16 @@
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#include <psp2/power.h>
+// The game keeps its graphics in memory (about 130 MB at the Vita's half detail, a little more while loading):
+// a bigger heap than VitaSDK's default. What is left of the Vita's main memory goes to vitaGL and the threads.
+extern "C" {
+int _newlib_heap_size_user = 192 * 1024 * 1024;
+unsigned int sceUserMainThreadStackSize = 1024 * 1024;
+}
+#endif
 
 namespace {
 
@@ -62,6 +72,9 @@ struct App {
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
 #ifdef __SWITCH__
         window = SDL_CreateWindow(GAME_TITLE, 0, 0, 1280, 720, SDL_WINDOW_FULLSCREEN);
+#elif defined(__vita__)
+        // the 1280x720 picture is scaled down to the Vita's 960x544 screen (filtered) by the GPU (vitaGL)
+        window = SDL_CreateWindow(GAME_TITLE, 0, 0, 960, 544, SDL_WINDOW_FULLSCREEN);
 #else
         window = SDL_CreateWindow(GAME_TITLE, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W * 2, SCREEN_H * 2,
                                   SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (headless ? SDL_WINDOW_HIDDEN : 0));
@@ -83,7 +96,7 @@ struct App {
             SDL_Log("%s", msg.c_str());
             if (!headless) {
                 showMessage("CANNOT LOAD GRAPHICS", msg + "\n\nPress any button to quit.");
-#ifndef __SWITCH__
+#if !defined(__SWITCH__) && !defined(__vita__)
                 SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, GAME_TITLE, msg.c_str(), window);
 #else
                 waitForButton();
@@ -230,8 +243,8 @@ struct App {
             else if (it == IT_QUIT) running = false;
             else changeItem(it, +1);
         }
-#ifndef __SWITCH__
-        if (m.back && !m.confirm) running = false;
+#if !defined(__SWITCH__) && !defined(__vita__)
+        if (m.back && !m.confirm) running = false;   // (consoles: Circle / B on the title screen must not quit)
 #endif
     }
 
@@ -433,7 +446,11 @@ struct App {
         }
         TextStyle hint = ui(9.5, rgb(225, 228, 240));
         if (driftTip) text.draw("TAP THE BRAKE IN A BEND TO DRIFT  -  DRIFTING REFILLS THE NITRO", SCREEN_W / 2.0, SCREEN_H - 42, hint, ALIGN_CENTER);
+#ifdef __vita__
+        text.draw("CROSS: ACCELERATE    CIRCLE: BRAKE    SQUARE / TRIANGLE: NITRO    L / R: GEARS    START: PAUSE", SCREEN_W / 2.0, SCREEN_H - 30, hint, ALIGN_CENTER);
+#else
         text.draw("P1: ARROWS, SPACE NITRO, Z/X GEARS    P2: WASD, SHIFT NITRO, Q/E    PADS: A/B, X/Y NITRO, LB/RB", SCREEN_W / 2.0, SCREEN_H - 30, hint, ALIGN_CENTER);
+#endif
         text.draw("v" GAME_VERSION "  -  by rsn8887", SCREEN_W / 2.0, SCREEN_H - 16, ui(8.5, rgb(170, 175, 200)), ALIGN_CENTER);
     }
 
@@ -691,6 +708,13 @@ int main(int argc, char** argv) {
 #ifdef __SWITCH__
     romfsInit();                             // the assets folder is packed into the .nro's romfs
 #endif
+#ifdef __vita__
+    // highest clocks: CPU 444 MHz, bus 222 MHz, GPU 222 MHz, GPU crossbar 166 MHz
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+#endif
 #ifdef __ANDROID__
     // the Back button (on some handhelds also the B button) comes to the game as a key instead of closing the app
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -878,6 +902,9 @@ int main(int argc, char** argv) {
     app.shutdown();
 #ifdef __SWITCH__
     romfsExit();
+#endif
+#ifdef __vita__
+    sceKernelExitProcess(0);
 #endif
     return 0;
 }

@@ -20,6 +20,7 @@ TextStyle styleDisplay(double size, Color top, Color bottom) {
 bool TextLayer::init() {
     if (TTF_Init() != 0) { SDL_Log("TTF_Init: %s", TTF_GetError()); return false; }
     ok_ = true;
+    owner_ = std::this_thread::get_id();
     return true;
 }
 
@@ -130,10 +131,8 @@ double TextLayer::width(const std::string& s, const TextStyle& st) {
     return w / scale_;
 }
 
-thread_local bool textMuted = false;
-
 void TextLayer::draw(const std::string& s, double x, double y, const TextStyle& st, Align a) {
-    if (s.empty() || !ok_ || textMuted) return;
+    if (s.empty() || !ok_ || std::this_thread::get_id() != owner_) return;
     if (a != ALIGN_LEFT) {
         double w = width(s, st);
         x -= a == ALIGN_CENTER ? w / 2 : w;

@@ -17,7 +17,7 @@ bool Audio::init() {
     want.freq = 44100;
     want.format = AUDIO_S16SYS;
     want.channels = 2;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     // all three game cores render in parallel: a longer buffer (~46 ms) rides out a slow frame without a gap
     want.samples = 2048;
 #else

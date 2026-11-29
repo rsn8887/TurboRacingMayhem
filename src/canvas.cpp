@@ -259,7 +259,7 @@ void Canvas::blitScaled(const Bitmap& src0, double dx, double dy, double dw, dou
     int cy1 = std::min({int(std::ceil(dy + (src->by1 + 1) / sy)) + 1, clip.y + clip.h, int(std::ceil(clipBottom))});
     if (cx0 >= cx1 || cy0 >= cy1) return;
 
-    thread_local std::vector<Tap> cols;
+    std::vector<Tap>& cols = scratch.get<std::vector<Tap>>(SCR_COLS);
     cols.resize(size_t(cx1 - cx0));
     for (int x = cx0; x < cx1; ++x) {
         Tap t = makeTap(x, dx, sx, src->w);
@@ -326,8 +326,8 @@ void Canvas::blitScaled(const Bitmap& src0, double dx, double dy, double dw, dou
         if (fy) {
             int t0 = std::min({ct[ka].i0, ct[ka].i1, ct[kb - 1].i0, ct[kb - 1].i1});
             int t1 = std::max({ct[ka].i0, ct[ka].i1, ct[kb - 1].i0, ct[kb - 1].i1});
-            thread_local std::vector<Color> vrow;
-            thread_local std::vector<unsigned char> vmask;
+            std::vector<Color>& vrow = scratch.get<std::vector<Color>>(SCR_VROW);
+            std::vector<unsigned char>& vmask = scratch.get<std::vector<unsigned char>>(SCR_VMASK);
             if (vrow.size() < size_t(sw)) vrow.resize(size_t(sw));
             const Color* row1 = spx + size_t(ty.i1) * sw;
             for (int t = t0; t <= t1; ++t) {

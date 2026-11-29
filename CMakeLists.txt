@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.13)
-project(TurboRacingMayhem VERSION 1.5.0 LANGUAGES CXX)
+
+set(PLATFORM "DESKTOP" CACHE STRING "DESKTOP, SWITCH or VITA (Android is detected from the NDK toolchain)")
+# PS Vita: VitaSDK's toolchain, unless one was given
+if(PLATFORM STREQUAL "VITA" AND NOT CMAKE_TOOLCHAIN_FILE)
+  if(NOT DEFINED ENV{VITASDK})
+    message(FATAL_ERROR "Please set VITASDK to your VitaSDK folder")
+  endif()
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake")
+endif()
+
+project(TurboRacingMayhem VERSION 1.5.0 LANGUAGES C CXX)
 add_compile_definitions(GAME_VERSION="${PROJECT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -8,9 +18,15 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(PLATFORM "DESKTOP" CACHE STRING "DESKTOP or SWITCH (Android is detected from the NDK toolchain)")
 # 2 = render at 1280x720 (default), 1 = render at 640x360 and scale up (for slow machines)
 set(TURBO_RENDER_SCALE 2 CACHE STRING "Render resolution multiplier of 640x360 (1 or 2)")
+# 2 = load the graphics at half detail (a quarter of the memory) but still render at the full resolution
+# (the default on the PS Vita, which doesn't have the memory for full detail)
+if(PLATFORM STREQUAL "VITA")
+  set(TURBO_ASSET_SHRINK 2 CACHE STRING "Load the graphics at 1 = full or 2 = half detail")
+else()
+  set(TURBO_ASSET_SHRINK 1 CACHE STRING "Load the graphics at 1 = full or 2 = half detail")
+endif()
 
 # the game: loads its graphics from PNG atlases in assets/
 set(SOURCES
@@ -34,7 +50,7 @@ if(PLATFORM STREQUAL "SWITCH")
   pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET SDL2_ttf sdl2)
   add_executable(turboracingmayhem ${SOURCES})
   target_include_directories(turboracingmayhem PRIVATE ${CMAKE_BINARY_DIR}/generated ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party/stb)
-  target_compile_definitions(turboracingmayhem PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE})
+  target_compile_definitions(turboracingmayhem PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE} TURBO_ASSET_SHRINK=${TURBO_ASSET_SHRINK})
   target_compile_options(turboracingmayhem PRIVATE -O3 -ffunction-sections)
   target_link_libraries(turboracingmayhem PRIVATE PkgConfig::SDL2)
   # the assets folder goes into the .nro's romfs (read as romfs:/assets)
@@ -42,6 +58,53 @@ if(PLATFORM STREQUAL "SWITCH")
   file(COPY ${CMAKE_SOURCE_DIR}/assets DESTINATION ${CMAKE_BINARY_DIR}/romfs)
   nx_generate_nacp(turboracingmayhem.nacp NAME "Turbo Racing Mayhem" AUTHOR "rsn8887" VERSION ${PROJECT_VERSION})
   nx_create_nro(turboracingmayhem NACP turboracingmayhem.nacp ICON ${CMAKE_SOURCE_DIR}/icon/icon_switch.jpg ROMFS ${CMAKE_BINARY_DIR}/romfs)
+elseif(PLATFORM STREQUAL "VITA")
+  # PS Vita (VitaSDK, with SDL2 built on vitaGL and SDL2_ttf from vdpm):
+  #   cmake -S TurboRacingMayhem -B build-vita -DPLATFORM=VITA
+  include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+  set(VITA_APP_NAME "Turbo Racing Mayhem")
+  set(VITA_TITLEID "TRMA00001")
+  math(EXPR VITA_MINOR "${PROJECT_VERSION_MINOR} * 10 + ${PROJECT_VERSION_PATCH}")
+  if(VITA_MINOR LESS 10)
+    set(VITA_MINOR "0${VITA_MINOR}")
+  endif()
+  set(VITA_VERSION "0${PROJECT_VERSION_MAJOR}.${VITA_MINOR}")   # 1.5.0 -> 01.50
+
+  add_executable(turboracingmayhem ${SOURCES})
+  target_include_directories(turboracingmayhem PRIVATE ${CMAKE_BINARY_DIR}/generated ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party/stb)
+  target_compile_definitions(turboracingmayhem PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE} TURBO_ASSET_SHRINK=${TURBO_ASSET_SHRINK})
+  # -fno-math-errno lets sqrt compile to a single VFP instruction (no change to results)
+  target_compile_options(turboracingmayhem PRIVATE -O3 -mcpu=cortex-a9 -mfpu=neon -fno-math-errno -Wall)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(VITALIBS REQUIRED sdl2 SDL2_ttf)
+  target_include_directories(turboracingmayhem PRIVATE ${VITALIBS_STATIC_INCLUDE_DIRS})
+  target_compile_options(turboracingmayhem PRIVATE ${VITALIBS_STATIC_CFLAGS_OTHER})
+  target_link_libraries(turboracingmayhem PRIVATE ${VITALIBS_STATIC_LDFLAGS} pthread ScePower_stub)
+  # VitaSDK's SDL2 is built with vitaGL, whose libvitashark calls into SceShaccCgExt (which needs taiHEN);
+  # SDL2's pkg-config file doesn't list them, so add them after the SDL libraries (static link order matters).
+  # The game draws through SDL's OpenGL ES renderer on vitaGL, which compiles its shaders at runtime:
+  # players need the shader compiler module ur0:data/libshacccg.suprx.
+  find_library(SHACCCGEXT_LIB SceShaccCgExt)
+  if(NOT SHACCCGEXT_LIB)
+    message(FATAL_ERROR "libSceShaccCgExt not found in VitaSDK - install it with:  vdpm SceShaccCgExt")
+  endif()
+  target_link_libraries(turboracingmayhem PRIVATE SceShaccCgExt taihen_stub SceShaccCg_stub)
+
+  # the assets folder goes into the .vpk (read as app0:/assets)
+  file(GLOB_RECURSE ASSET_FILES RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/assets/*)
+  set(VPK_ASSETS "")
+  foreach(F ${ASSET_FILES})
+    list(APPEND VPK_ASSETS FILE ${CMAKE_SOURCE_DIR}/${F} ${F})
+  endforeach()
+  vita_create_self(eboot.bin turboracingmayhem UNSAFE)
+  vita_create_vpk(TurboRacingMayhem.vpk ${VITA_TITLEID} eboot.bin
+    VERSION ${VITA_VERSION}
+    NAME ${VITA_APP_NAME}
+    FILE ${CMAKE_SOURCE_DIR}/vita/icon0.png sce_sys/icon0.png
+    FILE ${CMAKE_SOURCE_DIR}/vita/bg.png sce_sys/livearea/contents/bg.png
+    FILE ${CMAKE_SOURCE_DIR}/vita/startup.png sce_sys/livearea/contents/startup.png
+    FILE ${CMAKE_SOURCE_DIR}/vita/template.xml sce_sys/livearea/contents/template.xml
+    ${VPK_ASSETS})
 elseif(ANDROID)
   # Android: configured by Gradle (see android/), which passes the SDL2 and SDL2_ttf source trees. SDL's Java
   # activity loads libSDL2.so and the game, libmain.so; SDL2_ttf (with its bundled FreeType) is linked in statically.
@@ -64,7 +127,7 @@ elseif(ANDROID)
   add_subdirectory(${SDL2_TTF_SOURCE_DIR} ${CMAKE_BINARY_DIR}/SDL2_ttf EXCLUDE_FROM_ALL)
   add_library(main SHARED ${SOURCES})
   target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/generated ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party/stb)
-  target_compile_definitions(main PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE})
+  target_compile_definitions(main PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE} TURBO_ASSET_SHRINK=${TURBO_ASSET_SHRINK})
   target_compile_options(main PRIVATE -Wall -Wextra -O3)
   target_link_libraries(main PRIVATE SDL2::SDL2 SDL2_ttf)
   find_library(ANDROID_LOG log)
@@ -105,7 +168,7 @@ else()
   foreach(T ${GAME_TARGETS})
     target_link_libraries(${T} PRIVATE Threads::Threads)
     target_include_directories(${T} PRIVATE ${CMAKE_BINARY_DIR}/generated ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tools ${CMAKE_SOURCE_DIR}/third_party/stb)
-    target_compile_definitions(${T} PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE})
+    target_compile_definitions(${T} PRIVATE TURBO_RENDER_SCALE=${TURBO_RENDER_SCALE} TURBO_ASSET_SHRINK=${TURBO_ASSET_SHRINK})
     if(TARGET SDL2::SDL2)
       target_link_libraries(${T} PRIVATE $<TARGET_NAME_IF_EXISTS:SDL2::SDL2main> SDL2::SDL2)
     else()

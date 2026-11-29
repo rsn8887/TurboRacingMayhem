@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -25,7 +26,7 @@ namespace { template <class T> std::string num(T v) { std::ostringstream o; o <<
 #pragma GCC diagnostic pop
 #endif
 
-#if !defined(__SWITCH__)
+#if !defined(__SWITCH__) && !defined(__vita__)
 #include <filesystem>
 #endif
 
@@ -62,6 +63,8 @@ bool readFile(const std::string& path, std::vector<unsigned char>& out) {
     SDL_RWops* f = SDL_RWFromFile(path.c_str(), "rb");
     if (!f) return false;
     out.clear();
+    Sint64 size = SDL_RWsize(f);
+    if (size > 0) out.reserve(size_t(size));
     unsigned char buf[65536];
     size_t got;
     while ((got = SDL_RWread(f, buf, 1, sizeof(buf))) > 0) out.insert(out.end(), buf, buf + got);
@@ -125,6 +128,18 @@ void frameAround(Bitmap& dst, int x, int y, int w, int h) {
     for (int xx = x - 1; xx <= x + w; ++xx) { dst.set(xx, y - 1, FRAME); dst.set(xx, y + h, FRAME); }
     for (int yy = y - 1; yy <= y + h; ++yy) { dst.set(x - 1, yy, FRAME); dst.set(x + w, yy, FRAME); }
 }
+// the same, from decoded RGBA bytes
+Bitmap cutOutRgba(const unsigned char* d, int aw, int ah, int x, int y, int w, int h) {
+    Bitmap b(std::max(1, w), std::max(1, h));
+    for (int yy = 0; yy < h; ++yy)
+        for (int xx = 0; xx < w; ++xx) {
+            int sx = x + xx, sy = y + yy;
+            if (sx < 0 || sy < 0 || sx >= aw || sy >= ah) continue;
+            const unsigned char* p = d + (size_t(sy) * aw + sx) * 4;
+            b.px[size_t(yy) * b.w + xx] = (Color(p[3]) << 24) | (Color(p[0]) << 16) | (Color(p[1]) << 8) | Color(p[2]);
+        }
+    return b;
+}
 Bitmap cutOut(const Bitmap& atlas, int x, int y, int w, int h) {
     Bitmap b(std::max(1, w), std::max(1, h));
     for (int yy = 0; yy < h; ++yy)
@@ -177,7 +192,7 @@ std::vector<std::vector<std::string>> readLines(const std::string& path) {
 }
 
 // The assets are made for 1280x720. A game built for 640x360 halves them while loading (a quarter of the
-// memory; they would only ever be drawn shrunk anyway).
+// memory; they would only ever be drawn shrunk anyway). TURBO_ASSET_SHRINK=2 halves them too (PS Vita: memory).
 int g_shrink = 1;
 Bitmap shrunk(Bitmap b) { return g_shrink > 1 ? b.downsampled(g_shrink) : b; }
 void shrinkFrame(CarFrame& f) {
@@ -200,7 +215,7 @@ void shrinkFrame(CarFrame& f) {
 }
 
 bool makeDir(const std::string& d) {
-#if !defined(__SWITCH__)
+#if !defined(__SWITCH__) && !defined(__vita__)
     std::error_code ec;
     std::filesystem::create_directories(d, ec);
     return !ec;
@@ -358,12 +373,87 @@ bool saveAssets(const std::string& dir, const Graphics& g0, const CarSprites car
 }
 
 // ================================================================= load ====
+// The cars are loaded first, the largest sheet first: their decoding needs the most temporary memory, and done
+// while little else is loaded, the memory it frees again is reused by everything loaded after (this keeps the
+// peak low on machines with a fixed-size heap, like the PS Vita).
+bool loadCars(const std::string& dir, std::string& err) {
+    auto fail = [&](const std::string& m) { err = m; return false; };
+    std::vector<int> order;
+    std::vector<Sint64> size(CAR_TYPES, 0);
+    for (int t = 0; t < CAR_TYPES; ++t) {
+        order.push_back(t);
+        if (SDL_RWops* f = SDL_RWFromFile((inDir(dir, "cars/") + CAR_FILE[t] + ".png").c_str(), "rb")) { size[t] = SDL_RWsize(f); SDL_RWclose(f); }
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return size[a] > size[b]; });
+    for (int t : order) {
+        std::string base = inDir(dir, "cars/") + CAR_FILE[t];
+        // the decoded pixels are cut up directly (no full-size Bitmap copy: these sheets are the largest pictures)
+        int aw = 0, ah = 0;
+        std::unique_ptr<unsigned char, void (*)(void*)> rgba(loadImage(base + ".png", aw, ah, 4), stbi_image_free);
+        if (!rgba) return fail("missing or unreadable " + base + ".png");
+        int mw = 0, mh = 0;
+        std::vector<unsigned char> paint;
+        if (!readGreyPng(base + "_paint.png", mw, mh, paint) || mw != aw || mh != ah)
+            return fail("missing or mismatched " + base + "_paint.png (it must be the same size as " + CAR_FILE[t] + ".png)");
+        CarSprites& cs = carSprites(t);
+        int fw = CAR_BMP_W, fh = CAR_BMP_H;
+        for (int s = 0; s < CAR_YAWS; ++s)
+            for (int e = 0; e < CAR_ELEV; ++e) { cs.car[s][e] = CarFrame(); cs.brake[s][e].clear(); cs.exhaust[s][e].clear(); cs.tyres[s][e].clear(); }
+        for (auto& row : cs.glare)
+            for (auto& v : row) v.clear();
+        int found = 0;
+        for (auto& l : readLines(base + ".txt")) {
+            if (l[0] == "frame" && l.size() >= 3) { fw = std::stoi(l[1]); fh = std::stoi(l[2]); continue; }
+            if (l[0] == "exhaust" && l.size() >= 3) {
+                int s = std::stoi(l[1]), e = std::stoi(l[2]);
+                if (s < 0 || s >= CAR_YAWS || e < 0 || e >= CAR_ELEV) continue;
+                for (size_t i = 3; i + 1 < l.size(); i += 2) cs.exhaust[s][e].push_back({std::stod(l[i]), std::stod(l[i + 1])});
+                continue;
+            }
+            if (l[0] == "tyres" && l.size() >= 3) {
+                int s = std::stoi(l[1]), e = std::stoi(l[2]);
+                if (s < 0 || s >= CAR_YAWS || e < 0 || e >= CAR_ELEV) continue;
+                for (size_t i = 3; i + 1 < l.size(); i += 2) cs.tyres[s][e].push_back({std::stod(l[i]), std::stod(l[i + 1])});
+                continue;
+            }
+            if ((l[0] != "car" && l[0] != "brake" && l[0] != "shadow" && l[0] != "glare") || l.size() < 10) continue;
+            int s = std::stoi(l[1]), e = std::stoi(l[2]);
+            int x = std::stoi(l[3]), y = std::stoi(l[4]), w = std::stoi(l[5]), h = std::stoi(l[6]);
+            bool sh = l[0] == "shadow", signedYaw = sh || l[0] == "glare";
+            if (s < (signedYaw ? -(CAR_YAWS - 1) : 0) || s >= CAR_YAWS || e < 0 || e >= (sh ? CAR_SHADOW_ELEV : CAR_ELEV)) continue;
+            CarFrame f;
+            f.bmp = cutOutRgba(rgba.get(), aw, ah, x, y, w, h);
+            f.mask.w = f.bmp.w; f.mask.h = f.bmp.h;
+            f.mask.px.assign(size_t(f.bmp.w) * f.bmp.h, 0);
+            for (int yy = 0; yy < h; ++yy)
+                for (int xx = 0; xx < w; ++xx)
+                    if (x + xx < mw && y + yy < mh) f.mask.px[size_t(yy) * w + xx] = paint[size_t(y + yy) * mw + x + xx];
+            f.ox = std::stoi(l[7]); f.oy = std::stoi(l[8]);
+            f.scale = std::stod(l[9]);
+            f.frameW = fw; f.frameH = fh;
+            shrinkFrame(f);
+            if (l[0] == "car") { cs.car[s][e] = std::move(f); ++found; }
+            else if (l[0] == "brake") cs.brake[s][e].push_back(std::move(f));
+            else if (l[0] == "glare") cs.glare[s + CAR_YAWS - 1][e].push_back(std::move(f));
+            else cs.shadow[s + CAR_YAWS - 1][e] = std::move(f);
+        }
+        if (found != CAR_YAWS * CAR_ELEV)
+            return fail(base + ".txt lists " + std::to_string(found) + " car frames, expected " + std::to_string(CAR_YAWS * CAR_ELEV));
+    }
+    return true;
+}
+
 bool loadAssets(const std::string& dir, Graphics& g, std::string& err) {
     auto fail = [&](const std::string& m) { err = m; return false; };
     // which resolution were the assets made for? (backgrounds are 1024 layout units wide)
     g_shrink = 1;
     for (auto& l : readLines(inDir(dir, "backgrounds/stage1.txt")))
-        if (l[0] == "layer" && l.size() >= 5) { g_shrink = std::max(1, std::stoi(l[3]) / 1024 / RENDER_SCALE); break; }
+        if (l[0] == "layer" && l.size() >= 5) {
+            // TURBO_ASSET_SHRINK=2: no more detail than a 640x360 game uses, also when rendering at 1280x720
+            g_shrink = std::max(1, std::stoi(l[3]) / 1024 / std::max(1, RENDER_SCALE / TURBO_ASSET_SHRINK));
+            break;
+        }
+    if (!loadCars(dir, err)) return false;
     for (const Group& gr : groups()) {
         std::string base = inDir(dir, "scenery/") + gr.file;
         Bitmap atlas;
@@ -403,59 +493,6 @@ bool loadAssets(const std::string& dir, Graphics& g, std::string& err) {
             g.bg[st].push_back(std::move(L));
         }
     }
-    for (int t = 0; t < CAR_TYPES; ++t) {
-        std::string base = inDir(dir, "cars/") + CAR_FILE[t];
-        Bitmap atlas;
-        if (!readPng(base + ".png", atlas)) return fail("missing or unreadable " + base + ".png");
-        int mw = 0, mh = 0;
-        std::vector<unsigned char> paint;
-        if (!readGreyPng(base + "_paint.png", mw, mh, paint) || mw != atlas.w || mh != atlas.h)
-            return fail("missing or mismatched " + base + "_paint.png (it must be the same size as " + CAR_FILE[t] + ".png)");
-        CarSprites& cs = carSprites(t);
-        int fw = CAR_BMP_W, fh = CAR_BMP_H;
-        for (int s = 0; s < CAR_YAWS; ++s)
-            for (int e = 0; e < CAR_ELEV; ++e) { cs.car[s][e] = CarFrame(); cs.brake[s][e].clear(); cs.exhaust[s][e].clear(); cs.tyres[s][e].clear(); }
-        for (auto& row : cs.glare)
-            for (auto& v : row) v.clear();
-        int found = 0;
-        for (auto& l : readLines(base + ".txt")) {
-            if (l[0] == "frame" && l.size() >= 3) { fw = std::stoi(l[1]); fh = std::stoi(l[2]); continue; }
-            if (l[0] == "exhaust" && l.size() >= 3) {
-                int s = std::stoi(l[1]), e = std::stoi(l[2]);
-                if (s < 0 || s >= CAR_YAWS || e < 0 || e >= CAR_ELEV) continue;
-                for (size_t i = 3; i + 1 < l.size(); i += 2) cs.exhaust[s][e].push_back({std::stod(l[i]), std::stod(l[i + 1])});
-                continue;
-            }
-            if (l[0] == "tyres" && l.size() >= 3) {
-                int s = std::stoi(l[1]), e = std::stoi(l[2]);
-                if (s < 0 || s >= CAR_YAWS || e < 0 || e >= CAR_ELEV) continue;
-                for (size_t i = 3; i + 1 < l.size(); i += 2) cs.tyres[s][e].push_back({std::stod(l[i]), std::stod(l[i + 1])});
-                continue;
-            }
-            if ((l[0] != "car" && l[0] != "brake" && l[0] != "shadow" && l[0] != "glare") || l.size() < 10) continue;
-            int s = std::stoi(l[1]), e = std::stoi(l[2]);
-            int x = std::stoi(l[3]), y = std::stoi(l[4]), w = std::stoi(l[5]), h = std::stoi(l[6]);
-            bool sh = l[0] == "shadow", signedYaw = sh || l[0] == "glare";
-            if (s < (signedYaw ? -(CAR_YAWS - 1) : 0) || s >= CAR_YAWS || e < 0 || e >= (sh ? CAR_SHADOW_ELEV : CAR_ELEV)) continue;
-            CarFrame f;
-            f.bmp = cutOut(atlas, x, y, w, h);
-            f.mask.w = f.bmp.w; f.mask.h = f.bmp.h;
-            f.mask.px.assign(size_t(f.bmp.w) * f.bmp.h, 0);
-            for (int yy = 0; yy < h; ++yy)
-                for (int xx = 0; xx < w; ++xx)
-                    if (x + xx < mw && y + yy < mh) f.mask.px[size_t(yy) * w + xx] = paint[size_t(y + yy) * mw + x + xx];
-            f.ox = std::stoi(l[7]); f.oy = std::stoi(l[8]);
-            f.scale = std::stod(l[9]);
-            f.frameW = fw; f.frameH = fh;
-            shrinkFrame(f);
-            if (l[0] == "car") { cs.car[s][e] = std::move(f); ++found; }
-            else if (l[0] == "brake") cs.brake[s][e].push_back(std::move(f));
-            else if (l[0] == "glare") cs.glare[s + CAR_YAWS - 1][e].push_back(std::move(f));
-            else cs.shadow[s + CAR_YAWS - 1][e] = std::move(f);
-        }
-        if (found != CAR_YAWS * CAR_ELEV)
-            return fail(base + ".txt lists " + std::to_string(found) + " car frames, expected " + std::to_string(CAR_YAWS * CAR_ELEV));
-    }
     prepareCarSprites();
     return true;
 }
@@ -465,6 +502,9 @@ std::string findAssetsDir() {
     if (const char* e = SDL_getenv("TURBO_ASSETS")) tries.push_back(e);
 #if defined(__SWITCH__)
     tries.push_back("romfs:/assets");
+#endif
+#if defined(__vita__)
+    tries.push_back("app0:/assets");                  // packed into the .vpk
 #endif
 #if defined(__ANDROID__)
     tries.push_back("");                              // packed into the APK as its assets (see android/)

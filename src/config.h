@@ -16,6 +16,11 @@ constexpr int SCREEN_H = 360;
 #define TURBO_RENDER_SCALE 2          // cmake -DTURBO_RENDER_SCALE=1 renders at 640x360 (for slow machines)
 #endif
 constexpr int RENDER_SCALE = TURBO_RENDER_SCALE;
+// TURBO_ASSET_SHRINK=2 loads the sprites, cars and backgrounds at the detail of a 640x360 game (at 1280x720: half
+// detail, a quarter of the memory) while still rendering at the full resolution - for machines short on memory (PS Vita)
+#ifndef TURBO_ASSET_SHRINK
+#define TURBO_ASSET_SHRINK 1
+#endif
 constexpr int CANVAS_W = SCREEN_W * RENDER_SCALE;   // 1280
 constexpr int CANVAS_H = SCREEN_H * RENDER_SCALE;   // 720
 
